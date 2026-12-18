@@ -55,3 +55,8 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# Секреты и сессия Telegram
+appsettings.Local.json
+session.dat*
+*.session
