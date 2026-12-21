@@ -26,6 +26,18 @@ public sealed class Settings
     /// <summary>Какие группы/каналы мониторить: названия, @username или числовые id. Пусто = все.</summary>
     public List<string> SourceChats { get; set; } = new();
 
+    /// <summary>Отмечать прочитанным всё, что бот обработал в отслеживаемых чатах (true/false).</summary>
+    public bool MarkAsRead { get; set; }
+
+    /// <summary>При запуске один раз пройтись по непрочитанным сообщениям отслеживаемых чатов.</summary>
+    public bool ScanUnreadOnStart { get; set; } = true;
+
+    /// <summary>Максимум непрочитанных сообщений на чат при стартовом проходе (берутся самые новые).</summary>
+    public int UnreadScanLimit { get; set; } = 500;
+
+    /// <summary>Файл, где бот помнит последнее обработанное сообщение по каждому чату (чтобы не дублировать).</summary>
+    public string StatePath { get; set; } = "state.json";
+
     /// <summary>Пост подходит, если содержит ЛЮБОЕ из этих слов. Префикс "re:" = регулярка.</summary>
     public List<string> Include { get; set; } = new();
 

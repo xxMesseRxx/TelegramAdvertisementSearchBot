@@ -60,3 +60,10 @@ nunit-*.xml
 appsettings.Local.json
 session.dat*
 *.session
+state.json
+
+# Visual Studio (локальные файлы)
+.vs/
+*.csproj.user
+*.suo
+Properties/
