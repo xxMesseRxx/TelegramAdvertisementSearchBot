@@ -35,6 +35,9 @@ public sealed class Settings
     /// <summary>Максимум непрочитанных сообщений на чат при стартовом проходе (берутся самые новые).</summary>
     public int UnreadScanLimit { get; set; } = 500;
 
+    /// <summary>Каждые столько минут клиент пересоздаётся и догоняет пропущенное. 0 = не пересоздавать.</summary>
+    public int RestartIntervalMinutes { get; set; } = 10;
+
     /// <summary>Файл, где бот помнит последнее обработанное сообщение по каждому чату (чтобы не дублировать).</summary>
     public string StatePath { get; set; } = "state.json";
 

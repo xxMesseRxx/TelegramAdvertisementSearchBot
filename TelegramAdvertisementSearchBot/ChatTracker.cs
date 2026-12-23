@@ -5,42 +5,58 @@ using WTelegram;
 namespace TelegramAdvertisementSearchBot;
 
 /// <summary>
-/// Помнит последнее обработанное сообщение в каждом чате (защита от дублей после перезапуска)
-/// и, если включено, отмечает обработанные сообщения прочитанными (пачкой раз в пару секунд,
-/// чтобы не слать запрос на каждое сообщение).
+/// Помнит, что уже обработано в каждом чате (защита от дублей), и, если включено,
+/// отмечает обработанные сообщения прочитанными (пачкой раз в пару секунд,
+/// чтобы не слать запрос на каждое сообщение). Живёт дольше клиента: переживает его пересоздание.
 /// </summary>
 public sealed class ChatTracker
 {
-    private readonly Client _client;
     private readonly bool _markRead;
     private readonly string _statePath;
     private readonly object _lock = new();
-    private readonly Dictionary<long, int> _last;
+    private readonly Dictionary<long, int> _last;    // максимальный обработанный id (пишется в файл)
+    private readonly Dictionary<long, int> _checked; // всё до этого id включительно точно проверено
+    private readonly HashSet<(long ChatId, int MsgId)> _seen = new(); // обработанное выше _checked
     private readonly Dictionary<long, (InputPeer Peer, int MaxId)> _pendingRead = new();
     private bool _dirty;
 
-    public ChatTracker(Client client, bool markRead, string statePath)
+    public ChatTracker(bool markRead, string statePath)
     {
-        _client = client;
         _markRead = markRead;
         _statePath = statePath;
         _last = Load(statePath);
+        _checked = new(_last);
     }
 
-    /// <summary>Id последнего обработанного сообщения в чате (0 — ничего не обрабатывали).</summary>
-    public int Last(long chatId)
+    /// <summary>Id, до которого чат точно проверен (0 — ещё не проверяли).</summary>
+    public int CheckedUpTo(long chatId)
     {
-        lock (_lock) return _last.GetValueOrDefault(chatId);
+        lock (_lock) return _checked.GetValueOrDefault(chatId);
+    }
+
+    /// <summary>Отметить, что всё в чате до этого id включительно проверено.</summary>
+    public void SetChecked(long chatId, int msgId)
+    {
+        lock (_lock)
+        {
+            if (msgId <= _checked.GetValueOrDefault(chatId)) return;
+            _checked[chatId] = msgId;
+            _seen.RemoveWhere(x => x.ChatId == chatId && x.MsgId <= msgId);
+        }
     }
 
     /// <summary>Сообщение ещё не обрабатывали?</summary>
-    public bool IsNew(long chatId, int msgId) => msgId > Last(chatId);
+    public bool IsNew(long chatId, int msgId)
+    {
+        lock (_lock) return msgId > _checked.GetValueOrDefault(chatId) && !_seen.Contains((chatId, msgId));
+    }
 
     /// <summary>Сообщение обработано: запомнить и (по настройке) поставить в очередь на «прочитано».</summary>
     public void Processed(long chatId, int msgId, InputPeer? peer)
     {
         lock (_lock)
         {
+            _seen.Add((chatId, msgId));
             if (msgId > _last.GetValueOrDefault(chatId))
             {
                 _last[chatId] = msgId;
@@ -52,7 +68,7 @@ public sealed class ChatTracker
     }
 
     /// <summary>Отправить накопленные «прочитано» и сохранить состояние.</summary>
-    public async Task FlushAsync()
+    public async Task FlushAsync(Client client)
     {
         List<KeyValuePair<long, (InputPeer Peer, int MaxId)>> toRead;
         string? json = null;
@@ -71,12 +87,12 @@ public sealed class ChatTracker
         {
             try
             {
-                await _client.ReadHistory(peer, maxId);
+                await client.ReadHistory(peer, maxId);
             }
             catch (Exception ex)
             {
                 // Не страшно: следующее сообщение в этом чате отметит и это
-                Console.Error.WriteLine($"Не удалось отметить прочитанным чат {chatId}: {ex.Message}");
+                Log.Error($"Не удалось отметить прочитанным чат {chatId}: {ex.Message}");
             }
         }
 
@@ -85,15 +101,15 @@ public sealed class ChatTracker
     }
 
     /// <summary>Фоновый цикл: раз в пару секунд сбрасывает накопленное. Завершается по отмене.</summary>
-    public async Task RunAsync(CancellationToken ct)
+    public async Task RunAsync(Client client, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
             catch (OperationCanceledException) { break; }
 
-            try { await FlushAsync(); }
-            catch (Exception ex) { Console.Error.WriteLine($"Ошибка сохранения: {ex.Message}"); }
+            try { await FlushAsync(client); }
+            catch (Exception ex) { Log.Error($"Ошибка сохранения: {ex.Message}"); }
         }
     }
 
@@ -106,7 +122,7 @@ public sealed class ChatTracker
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"Не смог прочитать {path} ({ex.Message}), начинаю с чистого состояния.");
+            Log.Error($"Не смог прочитать {path} ({ex.Message}), начинаю с чистого состояния.");
         }
         return new();
     }

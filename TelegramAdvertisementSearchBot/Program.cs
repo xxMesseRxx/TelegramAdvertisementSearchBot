@@ -13,7 +13,7 @@ var config = new ConfigurationBuilder()
 var settings = config.Get<Settings>() ?? new Settings();
 if (settings.ApiId == 0 || string.IsNullOrWhiteSpace(settings.ApiHash) || string.IsNullOrWhiteSpace(settings.Phone))
 {
-    Console.Error.WriteLine("Заполни ApiId, ApiHash и Phone в appsettings.Local.json (см. README.md).");
+    Log.Error("Заполни ApiId, ApiHash и Phone в appsettings.Local.json (см. README.md).");
     return 1;
 }
 
@@ -21,7 +21,7 @@ var filter = new MessageFilter(settings);
 
 WTelegram.Helpers.Log = (level, text) =>
 {
-    if (level >= 3) Console.Error.WriteLine(text); // только предупреждения и ошибки
+    if (level >= 3) Log.Error(text); // только предупреждения и ошибки
 };
 
 string? Config(string what) => what switch
@@ -41,157 +41,101 @@ static string Prompt(string text)
     return Console.ReadLine() ?? "";
 }
 
-using var client = new Client(Config);
-var me = await client.LoginUserIfNeeded();
-Console.WriteLine($"Вошли как {me} (id {me.id})");
+using var stop = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
-// Куда пересылать
-InputPeer target = await ResolveTarget(client, settings.Target, me);
+// Помнит обработанное по каждому чату и (по настройке) отмечает прочитанным. Переживает пересоздание клиента.
+var tracker = new ChatTracker(settings.MarkAsRead, Path.GetFullPath(settings.StatePath));
+Log.Info($"Отмечать прочитанным: {(settings.MarkAsRead ? "ВКЛ" : "выкл")}");
 
-// Какие чаты слушать
-var dialogs = await client.Messages_GetAllDialogs();
-var sourceIds = ResolveSources(dialogs, settings.SourceChats);
-if (!string.IsNullOrWhiteSpace(settings.SourceFolder))
-{
-    var folderIds = await ResolveFolder(client, settings.SourceFolder);
-    sourceIds ??= new HashSet<long>();
-    sourceIds.UnionWith(folderIds);
-}
-Console.WriteLine(sourceIds is null
-    ? "Мониторим все группы и каналы."
-    : $"Мониторим чатов: {sourceIds.Count}");
-if (sourceIds is not null)
-    foreach (var id in sourceIds)
-        Console.WriteLine($"  - {dialogs.chats.GetValueOrDefault(id)?.Title ?? id.ToString()}");
+var restartEvery = settings.RestartIntervalMinutes > 0
+    ? TimeSpan.FromMinutes(settings.RestartIntervalMinutes)
+    : Timeout.InfiniteTimeSpan;
+var firstSession = true;
 
-// Помнит обработанное по каждому чату и (по настройке) отмечает прочитанным
-var tracker = new ChatTracker(client, settings.MarkAsRead, Path.GetFullPath(settings.StatePath));
-Console.WriteLine($"Отмечать прочитанным: {(settings.MarkAsRead ? "ВКЛ" : "выкл")}");
-
-// Пока идёт стартовый проход по непрочитанным, новые сообщения копим в очереди (и не блокируем обработчик
-// библиотеки), потом обрабатываем по порядку — так ничего не потеряется и не перепутается.
-var gate = new object();
-var scanning = settings.ScanUnreadOnStart;
-var queued = new List<(Message Msg, IDictionary<long, ChatBase> Chats)>();
-
-client.OnUpdates += async updates =>
-{
-    foreach (var update in updates.UpdateList)
-    {
-        MessageBase? message = update switch
-        {
-            UpdateNewMessage u => u.message, // включая UpdateNewChannelMessage
-            _ => null
-        };
-        if (message is not Message msg) continue;
-
-        lock (gate)
-        {
-            if (scanning)
-            {
-                queued.Add((msg, updates.Chats));
-                continue;
-            }
-        }
-        await Process(msg, updates.Chats, throttle: false);
-    }
-};
-
-// Обработать одно сообщение: переслать, если подходит; запомнить; поставить «прочитано»
-async Task Process(Message msg, IDictionary<long, ChatBase> chatHints, bool throttle)
+while (!stop.IsCancellationRequested)
 {
     try
     {
-        if (msg.flags.HasFlag(Message.Flags.out_)) return;               // свои сообщения не трогаем
-        var peer = msg.peer_id;
-        if (peer is not (PeerChat or PeerChannel)) return;               // только группы/каналы, не личка
-        if (sourceIds is not null && !sourceIds.Contains(peer.ID)) return;
-        if (!tracker.IsNew(peer.ID, msg.id)) return;                     // уже обрабатывали (повтор/перезапуск)
-
-        // Берём чат из диалогов (там полный access_hash); в обновлениях бывают урезанные "min"-объекты -> CHANNEL_INVALID
-        var chat = dialogs.chats.GetValueOrDefault(peer.ID) ??
-                   (chatHints.TryGetValue(peer.ID, out var hinted) ? hinted : null);
-
-        if (filter.IsMatch(msg.message))
-        {
-            await Forward(msg, chat);
-            if (throttle) await Task.Delay(500); // при пачке старых сообщений не упираться в лимиты Telegram
-        }
-
-        // Дошли сюда без ошибок — считаем прочитанным (при ошибке пересылки останется непрочитанным)
-        tracker.Processed(peer.ID, msg.id, chat?.ToInputPeer());
+        await RunSession();
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"Ошибка обработки сообщения {msg.id}: {ex.Message}");
+        var pause = restartEvery == Timeout.InfiniteTimeSpan ? TimeSpan.FromMinutes(1) : restartEvery;
+        Log.Error($"Сбой: {ex.Message}. Повторная попытка через {pause.TotalMinutes} мин.");
+        try { await Task.Delay(pause, stop.Token); }
+        catch (OperationCanceledException) { }
     }
 }
+return 0;
 
-async Task Forward(Message msg, ChatBase? chat)
+// Один «сеанс»: подключиться, догнать пропущенное, слушать новые сообщения до очередного пересоздания
+async Task RunSession()
 {
-    var title = chat?.Title ?? msg.peer_id.ID.ToString();
-    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Совпадение в «{title}»: {Shorten(msg.message)}");
+    using var client = new Client(Config);
 
-    try
+    // Пока идёт догон пропущенного, новые сообщения копим в очереди, потом обрабатываем
+    var gate = new object();
+    var scanning = true;
+    var queued = new List<(Message Msg, IDictionary<long, ChatBase> Chats)>();
+    var processing = new SemaphoreSlim(1); // по одному сообщению за раз
+    var closed = false;
+
+    // Заполняются после входа (до этого сообщения только копятся в очереди)
+    InputPeer target = InputPeer.Self;
+    Messages_Dialogs dialogs = null!;
+    HashSet<long>? sourceIds = null;
+
+    client.OnUpdates += async updates =>
     {
-        if (chat is not null)
+        foreach (var update in updates.UpdateList)
         {
-            await client.Messages_ForwardMessages(chat.ToInputPeer(), [msg.id], [Helpers.RandomLong()], target);
-            return;
+            MessageBase? message = update switch
+            {
+                UpdateNewMessage u => u.message, // включая UpdateNewChannelMessage
+                _ => null
+            };
+            if (message is not Message msg) continue;
+
+            lock (gate)
+            {
+                if (scanning)
+                {
+                    queued.Add((msg, updates.Chats));
+                    continue;
+                }
+            }
+            await Process(msg, updates.Chats, throttle: false);
         }
-    }
-    catch (RpcException ex) when (ex.Code == 400 && ex.Message.Contains("CHAT_FORWARDS_RESTRICTED"))
+    };
+
+    var me = await client.LoginUserIfNeeded();
+    Log.Info($"Вошли как {me} (id {me.id})");
+
+    // Куда пересылать
+    target = await ResolveTarget(client, settings.Target, me);
+
+    // Какие чаты слушать (перечитывается при каждом пересоздании)
+    dialogs = await client.Messages_GetAllDialogs();
+    sourceIds = ResolveSources(dialogs, settings.SourceChats);
+    if (!string.IsNullOrWhiteSpace(settings.SourceFolder))
     {
-        // падаем ниже на копирование текста
+        var folderIds = await ResolveFolder(client, settings.SourceFolder);
+        sourceIds ??= new HashSet<long>();
+        sourceIds.UnionWith(folderIds);
     }
-
-    // Пересылка запрещена в этой группе — отправляем копию текста со ссылкой
-    var link = chat is Channel { username: { Length: > 0 } uname } ? $"\nhttps://t.me/{uname}/{msg.id}" : "";
-    await client.SendMessageAsync(target, $"📢 {title}\n\n{msg.message}{link}");
-}
-
-// Разовый проход по непрочитанным сообщениям отслеживаемых чатов (от старых к новым)
-async Task ScanUnread()
-{
-    var total = 0;
-    foreach (var d in dialogs.dialogs.OfType<Dialog>())
+    if (sourceIds is null)
+        Log.Info("Мониторим все группы и каналы.");
+    else if (firstSession)
     {
-        if (d.peer is not (PeerChat or PeerChannel)) continue;
-        if (sourceIds is not null && !sourceIds.Contains(d.peer.ID)) continue;
-        if (dialogs.chats.GetValueOrDefault(d.peer.ID) is not { } chat) continue;
-
-        // Начинаем после того, что прочитано в Telegram ИЛИ уже обработано нами (что больше)
-        var minId = Math.Max(d.read_inbox_max_id, tracker.Last(d.peer.ID));
-        if (d.top_message <= minId) continue;
-
-        var input = chat.ToInputPeer();
-        var collected = new List<MessageBase>();
-        var offsetId = 0;
-        while (collected.Count < settings.UnreadScanLimit)
-        {
-            var page = await client.Messages_GetHistory(input, offset_id: offsetId, limit: 100, min_id: minId);
-            if (page.Messages.Length == 0) break;
-            collected.AddRange(page.Messages);
-            offsetId = page.Messages.Min(m => m.ID);   // следующая страница — старее этой
-            if (page.Messages.Length < 100) break;
-        }
-        if (collected.Count == 0) continue;
-
-        Console.WriteLine($"Непрочитанные в «{chat.Title}»: {collected.Count}");
-        foreach (var m in collected.OrderBy(m => m.ID))
-        {
-            if (m is Message msg) await Process(msg, dialogs.chats, throttle: true);
-            else tracker.Processed(d.peer.ID, m.ID, input); // служебные сообщения: просто считаем прочитанными
-        }
-        total += collected.Count;
+        Log.Info($"Мониторим чатов: {sourceIds.Count}");
+        foreach (var id in sourceIds)
+            Console.WriteLine($"  - {dialogs.chats.GetValueOrDefault(id)?.Title ?? id.ToString()}");
     }
-    Console.WriteLine($"Проход по непрочитанным завершён, сообщений: {total}");
-}
 
-if (settings.ScanUnreadOnStart)
-{
-    try { await ScanUnread(); }
-    catch (Exception ex) { Console.Error.WriteLine($"Ошибка прохода по непрочитанным: {ex.Message}"); }
+    try { await CatchUp(); }
+    catch (Exception ex) { Log.Error($"Ошибка догона пропущенных сообщений: {ex.Message}"); }
+    firstSession = false;
 
     // Обработать накопившиеся за это время новые сообщения, и только потом перейти в обычный режим
     while (true)
@@ -205,19 +149,142 @@ if (settings.ScanUnreadOnStart)
         }
         foreach (var (msg, chats) in batch) await Process(msg, chats, throttle: false);
     }
+
+    using var flushStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+    var flushLoop = tracker.RunAsync(client, flushStop.Token);
+
+    Log.Info(restartEvery == Timeout.InfiniteTimeSpan
+        ? "Работаем. Ctrl+C для выхода."
+        : $"Работаем. Переподключение через {restartEvery.TotalMinutes} мин. Ctrl+C для выхода.");
+    try { await Task.Delay(restartEvery, stop.Token); }
+    catch (OperationCanceledException) { }
+
+    flushStop.Cancel();
+    await flushLoop;
+
+    // Дождаться сообщения, которое сейчас обрабатывается, и больше не принимать новые:
+    // всё, что придёт после этого, подберёт догон в следующем сеансе
+    await processing.WaitAsync();
+    closed = true;
+    processing.Release();
+
+    await tracker.FlushAsync(client); // досохранить состояние и «прочитано»
+
+    // Обработать одно сообщение: переслать, если подходит; запомнить; поставить «прочитано».
+    // false — не получилось (попробуем снова при следующем догоне)
+    async Task<bool> Process(Message msg, IDictionary<long, ChatBase> chatHints, bool throttle)
+    {
+        await processing.WaitAsync();
+        try
+        {
+            if (closed) return false;
+            if (msg.flags.HasFlag(Message.Flags.out_)) return true;          // свои сообщения не трогаем
+            var peer = msg.peer_id;
+            if (peer is not (PeerChat or PeerChannel)) return true;          // только группы/каналы, не личка
+            if (sourceIds is not null && !sourceIds.Contains(peer.ID)) return true;
+            if (!tracker.IsNew(peer.ID, msg.id)) return true;                // уже обрабатывали
+
+            // Берём чат из диалогов (там полный access_hash); в обновлениях бывают урезанные "min"-объекты -> CHANNEL_INVALID
+            var chat = dialogs.chats.GetValueOrDefault(peer.ID) ??
+                       (chatHints.TryGetValue(peer.ID, out var hinted) ? hinted : null);
+
+            if (filter.IsMatch(msg.message))
+            {
+                await Forward(msg, chat);
+                if (throttle) await Task.Delay(500); // при пачке старых сообщений не упираться в лимиты Telegram
+            }
+
+            // Дошли сюда без ошибок — считаем прочитанным (при ошибке пересылки останется непрочитанным)
+            tracker.Processed(peer.ID, msg.id, chat?.ToInputPeer());
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Ошибка обработки сообщения {msg.id}: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            processing.Release();
+        }
+    }
+
+    async Task Forward(Message msg, ChatBase? chat)
+    {
+        var title = chat?.Title ?? msg.peer_id.ID.ToString();
+        Log.Info($"Совпадение в «{title}»: {Shorten(msg.message)}");
+
+        try
+        {
+            if (chat is not null)
+            {
+                await client.Messages_ForwardMessages(chat.ToInputPeer(), [msg.id], [Helpers.RandomLong()], target);
+                return;
+            }
+        }
+        catch (RpcException ex) when (ex.Code == 400 && ex.Message.Contains("CHAT_FORWARDS_RESTRICTED"))
+        {
+            // падаем ниже на копирование текста
+        }
+
+        // Пересылка запрещена в этой группе — отправляем копию текста со ссылкой
+        var link = chat is Channel { username: { Length: > 0 } uname } ? $"\nhttps://t.me/{uname}/{msg.id}" : "";
+        await client.SendMessageAsync(target, $"📢 {title}\n\n{msg.message}{link}");
+    }
+
+    // Проход по пропущенным сообщениям отслеживаемых чатов (от старых к новым).
+    // При запуске программы — по непрочитанным (если ScanUnreadOnStart), после переподключения —
+    // по всему, что появилось с прошлой проверки (даже если уже прочитано с телефона).
+    async Task CatchUp()
+    {
+        var total = 0;
+        foreach (var d in dialogs.dialogs.OfType<Dialog>())
+        {
+            if (d.peer is not (PeerChat or PeerChannel)) continue;
+            if (sourceIds is not null && !sourceIds.Contains(d.peer.ID)) continue;
+            if (dialogs.chats.GetValueOrDefault(d.peer.ID) is not { } chat) continue;
+
+            var checkedUpTo = tracker.CheckedUpTo(d.peer.ID);
+            int minId;
+            if (firstSession)
+            {
+                if (!settings.ScanUnreadOnStart) { tracker.SetChecked(d.peer.ID, d.top_message); continue; }
+                // Начинаем после того, что прочитано в Telegram ИЛИ уже обработано нами (что больше)
+                minId = Math.Max(d.read_inbox_max_id, checkedUpTo);
+            }
+            else
+                minId = checkedUpTo > 0 ? checkedUpTo : d.read_inbox_max_id;
+
+            if (d.top_message <= minId) { tracker.SetChecked(d.peer.ID, d.top_message); continue; }
+
+            var input = chat.ToInputPeer();
+            var collected = new List<MessageBase>();
+            var offsetId = 0;
+            while (collected.Count < settings.UnreadScanLimit)
+            {
+                var page = await client.Messages_GetHistory(input, offset_id: offsetId, limit: 100, min_id: minId);
+                if (page.Messages.Length == 0) break;
+                collected.AddRange(page.Messages);
+                offsetId = page.Messages.Min(m => m.ID);   // следующая страница — старее этой
+                if (page.Messages.Length < 100) break;
+            }
+
+            var allDone = true;
+            foreach (var m in collected.OrderBy(m => m.ID))
+            {
+                if (stop.IsCancellationRequested) return;
+                if (m is Message msg)
+                {
+                    if (tracker.IsNew(d.peer.ID, msg.id)) total++;
+                    allDone &= await Process(msg, dialogs.chats, throttle: true);
+                }
+                else tracker.Processed(d.peer.ID, m.ID, input); // служебные сообщения: просто считаем прочитанными
+            }
+            if (allDone) tracker.SetChecked(d.peer.ID, d.top_message);
+        }
+        if (total > 0) Log.Info($"Догнали пропущенные сообщения: {total}");
+    }
 }
-
-using var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
-var flushLoop = tracker.RunAsync(cts.Token);
-
-Console.WriteLine("Работаем. Ctrl+C для выхода.");
-try { await Task.Delay(Timeout.Infinite, cts.Token); }
-catch (OperationCanceledException) { }
-
-await flushLoop;
-await tracker.FlushAsync(); // досохранить состояние и «прочитано»
-return 0;
 
 static async Task<InputPeer> ResolveTarget(Client client, string target, User me)
 {
@@ -246,7 +313,7 @@ static async Task<HashSet<long>> ResolveFolder(Client client, string folderName)
         f?.Title?.text.Equals(folderName.Trim(), StringComparison.OrdinalIgnoreCase) == true);
     if (folder is null)
     {
-        Console.Error.WriteLine($"Предупреждение: папка «{folderName}» не найдена.");
+        Log.Error($"Предупреждение: папка «{folderName}» не найдена.");
         return result;
     }
 
@@ -269,7 +336,7 @@ static HashSet<long>? ResolveSources(Messages_Dialogs dialogs, List<string> want
             c.ID.ToString() == key ||
             (c is Channel ch && ch.username is not null && ch.username.Equals(key.TrimStart('@'), StringComparison.OrdinalIgnoreCase)))
             .ToList();
-        if (matches.Count == 0) Console.Error.WriteLine($"Предупреждение: чат «{key}» не найден среди твоих диалогов.");
+        if (matches.Count == 0) Log.Error($"Предупреждение: чат «{key}» не найден среди твоих диалогов.");
         foreach (var m in matches) result.Add(m.ID);
     }
     return result;
