@@ -48,28 +48,31 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 var tracker = new ChatTracker(settings.MarkAsRead, Path.GetFullPath(settings.StatePath));
 Log.Info($"Отмечать прочитанным: {(settings.MarkAsRead ? "ВКЛ" : "выкл")}");
 
-var restartEvery = settings.RestartIntervalMinutes > 0
-    ? TimeSpan.FromMinutes(settings.RestartIntervalMinutes)
+var checkEvery = settings.HealthCheckMinutes > 0
+    ? TimeSpan.FromMinutes(settings.HealthCheckMinutes)
     : Timeout.InfiniteTimeSpan;
+var reconnectPause = TimeSpan.FromSeconds(30);
 var firstSession = true;
 
 while (!stop.IsCancellationRequested)
 {
     try
     {
-        await RunSession();
+        await RunSession(); // возвращается только при обрыве связи или Ctrl+C
     }
     catch (Exception ex)
     {
-        var pause = restartEvery == Timeout.InfiniteTimeSpan ? TimeSpan.FromMinutes(1) : restartEvery;
-        Log.Error($"Сбой: {ex.Message}. Повторная попытка через {pause.TotalMinutes} мин.");
-        try { await Task.Delay(pause, stop.Token); }
-        catch (OperationCanceledException) { }
+        Log.Error($"Сбой: {ex.Message}");
     }
+    if (stop.IsCancellationRequested) break;
+
+    Log.Info($"Переподключаюсь через {reconnectPause.TotalSeconds} с.");
+    try { await Task.Delay(reconnectPause, stop.Token); }
+    catch (OperationCanceledException) { }
 }
 return 0;
 
-// Один «сеанс»: подключиться, догнать пропущенное, слушать новые сообщения до очередного пересоздания
+// Один «сеанс»: подключиться, догнать пропущенное, слушать новые сообщения, пока есть связь
 async Task RunSession()
 {
     using var client = new Client(Config);
@@ -85,6 +88,14 @@ async Task RunSession()
     InputPeer target = InputPeer.Self;
     Messages_Dialogs dialogs = null!;
     HashSet<long>? sourceIds = null;
+
+    // Библиотека сначала сама пытается восстановить связь; ReactorError — значит, не смогла
+    var lost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.OnOther += other =>
+    {
+        if (other is ReactorError error) lost.TrySetResult(error.Exception.Message);
+        return Task.CompletedTask;
+    };
 
     client.OnUpdates += async updates =>
     {
@@ -115,15 +126,8 @@ async Task RunSession()
     // Куда пересылать
     target = await ResolveTarget(client, settings.Target, me);
 
-    // Какие чаты слушать (перечитывается при каждом пересоздании)
-    dialogs = await client.Messages_GetAllDialogs();
-    sourceIds = ResolveSources(dialogs, settings.SourceChats);
-    if (!string.IsNullOrWhiteSpace(settings.SourceFolder))
-    {
-        var folderIds = await ResolveFolder(client, settings.SourceFolder);
-        sourceIds ??= new HashSet<long>();
-        sourceIds.UnionWith(folderIds);
-    }
+    // Какие чаты слушать
+    await LoadChats();
     if (sourceIds is null)
         Log.Info("Мониторим все группы и каналы.");
     else if (firstSession)
@@ -153,11 +157,8 @@ async Task RunSession()
     using var flushStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
     var flushLoop = tracker.RunAsync(client, flushStop.Token);
 
-    Log.Info(restartEvery == Timeout.InfiniteTimeSpan
-        ? "Работаем. Ctrl+C для выхода."
-        : $"Работаем. Переподключение через {restartEvery.TotalMinutes} мин. Ctrl+C для выхода.");
-    try { await Task.Delay(restartEvery, stop.Token); }
-    catch (OperationCanceledException) { }
+    Log.Info("Работаем. Ctrl+C для выхода.");
+    await WaitForDisconnect();
 
     flushStop.Cancel();
     await flushLoop;
@@ -169,6 +170,53 @@ async Task RunSession()
     processing.Release();
 
     await tracker.FlushAsync(client); // досохранить состояние и «прочитано»
+
+    // Список диалогов и отслеживаемых чатов (перечитывается при каждой проверке)
+    async Task LoadChats()
+    {
+        var loaded = await client.Messages_GetAllDialogs();
+        var ids = ResolveSources(loaded, settings.SourceChats);
+        if (!string.IsNullOrWhiteSpace(settings.SourceFolder))
+        {
+            var folderIds = await ResolveFolder(client, settings.SourceFolder);
+            ids ??= new HashSet<long>();
+            ids.UnionWith(folderIds);
+        }
+        dialogs = loaded;
+        sourceIds = ids;
+    }
+
+    // Ждём обрыва связи. Заодно раз в HealthCheckMinutes проверяем, что связь жива, и подбираем
+    // сообщения, которые могли потеряться, пока библиотека сама восстанавливала соединение
+    async Task WaitForDisconnect()
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            var delay = Task.Delay(checkEvery, stop.Token);
+            if (await Task.WhenAny(delay, lost.Task) == lost.Task)
+            {
+                Log.Error($"Связь потеряна: {await lost.Task}");
+                return;
+            }
+            if (stop.IsCancellationRequested) return;
+
+            try
+            {
+                await LoadChats().WaitAsync(TimeSpan.FromMinutes(1)); // зависший запрос тоже считаем обрывом
+                await CatchUp();
+            }
+            catch (RpcException ex)
+            {
+                // Telegram ответил ошибкой — значит, связь есть, пересоздавать клиента незачем
+                Log.Error($"Ошибка проверки: {ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Проверка связи не прошла: {ex.Message}");
+                return;
+            }
+        }
+    }
 
     // Обработать одно сообщение: переслать, если подходит; запомнить; поставить «прочитано».
     // false — не получилось (попробуем снова при следующем догоне)
@@ -233,7 +281,7 @@ async Task RunSession()
     }
 
     // Проход по пропущенным сообщениям отслеживаемых чатов (от старых к новым).
-    // При запуске программы — по непрочитанным (если ScanUnreadOnStart), после переподключения —
+    // При запуске программы — по непрочитанным (если ScanUnreadOnStart), при проверках и после переподключения —
     // по всему, что появилось с прошлой проверки (даже если уже прочитано с телефона).
     async Task CatchUp()
     {
